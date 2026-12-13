@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+[ "$1" = configure ] || exit 0
+depmod @KREL@
+# hand over a dongle that is already plugged
+udevadm control --reload 2>/dev/null || true
+udevadm trigger -c add -s usb -a bInterfaceNumber=00 2>/dev/null || true

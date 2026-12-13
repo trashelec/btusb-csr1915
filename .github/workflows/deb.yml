@@ -55,21 +55,21 @@ jobs:
       - name: Build and package
         run: |
           make KDIR=$KDIR $KMAKE
-          modinfo -F vermagic btusb.ko | grep "^$KREL "
+          modinfo -F vermagic btusb_csr1915.ko | grep "^$KREL "
           P=pkg
           install -d $P/DEBIAN
-          install -D -m 0644 btusb.ko $P/lib/modules/$KREL/updates/btusb.ko
-          ${{ matrix.cross }}strip --strip-debug $P/lib/modules/$KREL/updates/btusb.ko
-          printf '#!/bin/sh\nset -e\n[ "$1" = configure ] || exit 0\ndepmod %s\necho "btusb-csr1915: reboot, or: modprobe -r btusb; modprobe btusb"\n' $KREL > $P/DEBIAN/postinst
-          printf '#!/bin/sh\nset -e\n[ "$1" = remove ] || exit 0\n[ ! -d /lib/modules/%s ] || depmod %s\n' $KREL $KREL > $P/DEBIAN/postrm
+          make install-files DESTDIR=$PWD/$P KREL=$KREL
+          ${{ matrix.cross }}strip --strip-debug $P/lib/modules/$KREL/updates/btusb_csr1915.ko
+          sed "s/@KREL@/$KREL/g" debian/postinst > $P/DEBIAN/postinst
+          sed "s/@KREL@/$KREL/g" debian/postrm > $P/DEBIAN/postrm
           chmod 755 $P/DEBIAN/postinst $P/DEBIAN/postrm
           sh -n $P/DEBIAN/postinst; sh -n $P/DEBIAN/postrm
-          printf '%s\n' "Package: btusb-csr1915-$KREL" "Version: 1" "Architecture: ${{ matrix.deb }}" \
+          printf '%s\n' "Package: btusb-csr1915-$KREL" "Version: 2" "Architecture: ${{ matrix.deb }}" \
             "Maintainer: trashelec" "Section: kernel" "Priority: optional" "Depends: $IMGPKG (= $IMGVER)" \
             "Homepage: https://github.com/trashelec/btusb-csr1915" \
-            "Description: btusb with a fix for the CSR clone 0a12:0001 rev 19.15 ($KREL)" \
-            " Takes the place of the kernel's own btusb; other dongles are not changed." > $P/DEBIAN/control
-          dpkg-deb --root-owner-group -b $P btusb-csr1915_1_${{ matrix.box }}_$KREL.deb
+            "Description: driver for the CSR Bluetooth clone 0a12:0001 rev 19.15 ($KREL)" \
+            " Takes only that dongle over from btusb; other dongles are not touched." > $P/DEBIAN/control
+          dpkg-deb --root-owner-group -b $P btusb-csr1915_2_${{ matrix.box }}_$KREL.deb
           dpkg-deb -I *.deb; dpkg-deb -c *.deb
       - uses: actions/upload-artifact@v4
         with:

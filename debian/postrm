@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+[ "$1" = remove ] || exit 0
+[ ! -d /lib/modules/@KREL@ ] || depmod @KREL@
+udevadm control --reload 2>/dev/null || true
+echo "btusb-csr1915: replug the dongle or reboot to go back to btusb"

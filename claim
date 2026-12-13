@@ -1,0 +1,11 @@
+#!/bin/sh
+# Called by udev with the name of the dongle's first interface (e.g. 1-1:1.0):
+# take it from the kernel's btusb, which may be built in and probes first.
+i=$1
+d=/sys/bus/usb/devices/$i
+[ -e "$d" ] || exit 0
+drv=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)
+[ "$drv" = btusb_csr1915 ] && exit 0
+[ "$drv" = btusb ] && echo "$i" > /sys/bus/usb/drivers/btusb/unbind
+modprobe btusb_csr1915 || { echo "$i" > /sys/bus/usb/drivers/btusb/bind; exit 1; }
+[ -e "$d/driver" ] || echo "$i" > /sys/bus/usb/drivers/btusb_csr1915/bind
