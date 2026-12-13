@@ -1065,6 +1065,9 @@ struct btusb_data {
 	int oob_wake_irq;   /* irq for out-of-band wake-on-bt */
 
 	struct dentry *force_poll_sync_dentry;
+
+	struct sk_buff *csr_key_skb;	/* CSR 1915: held link key event */
+	bool csr_accepting;
 };
 
 static void btusb_reset(struct hci_dev *hdev)
@@ -2346,6 +2349,110 @@ static int btusb_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	}
 
 	return -EILSEQ;
+}
+
+/* 0a12:0001 bcdDevice 0x1915 (CSR clone, HCI 2.0 rev 0x0044, LMP 0x0003):
+ * ep0 randomly stalls 2-10% of the HCI commands, whatever the opcode, and
+ * after some dozens of stalls the firmware hangs until it is power cycled.
+ * With a standard GET_STATUS in front of every command the stalls drop to
+ * 0.2% and the hang is gone (50000 commands), so send commands synchronously
+ * with that in front, and repeat the pair for the few stalls that are left.
+ */
+static int btusb_send_frame_csr_1915(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	struct btusb_data *data = hci_get_drvdata(hdev);
+	int retry, err;
+	u16 status;
+	void *buf;
+
+	if (hci_skb_pkt_type(skb) != HCI_COMMAND_PKT)
+		return btusb_send_frame(hdev, skb);
+
+	buf = kmemdup(skb->data, skb->len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	err = usb_autopm_get_interface(data->intf);
+	if (err < 0)
+		goto free;
+
+	for (retry = 0; retry < 10; retry++) {
+		/* Result ignored: a stall here is harmless */
+		usb_get_std_status(data->udev, USB_RECIP_DEVICE, 0, &status);
+		usleep_range(1000, 1500);
+
+		err = usb_control_msg(data->udev, usb_sndctrlpipe(data->udev, 0),
+				      data->cmdreq, data->cmdreq_type, 0, 0,
+				      buf, skb->len, 100);
+		if (err != -EPIPE && err != -ETIMEDOUT)
+			break;
+	}
+	usb_autopm_put_interface(data->intf);
+
+	if (err >= 0) {
+		hdev->stat.cmd_tx++;
+		hdev->stat.byte_tx += skb->len;
+		kfree_skb(skb);
+		err = 0;
+	} else {
+		hdev->stat.err_tx++;
+	}
+free:
+	kfree(buf);
+	return err;
+}
+
+/* The same clone reports 0 free command slots for as long as a page lasts
+ * (5.12 s), but the core resets the controller after 4 s of that.
+ *
+ * If it switches role while accepting a connection, it then fails every
+ * authentication by itself, without asking the host for the PIN or link key,
+ * so hide the role switch feature.
+ *
+ * A peer that pairs while the connection is being set up makes the link key
+ * arrive before Connection Complete, and then hci_link_key_notify_evt() drops
+ * the connection behind the controller's back. Deliver the key after it.
+ */
+static int btusb_recv_event_csr_1915(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	struct btusb_data *data = hci_get_drvdata(hdev);
+	struct hci_event_hdr *hdr = (void *)skb->data;
+	struct hci_rp_read_local_features *rp;
+	struct hci_ev_cmd_complete *cc;
+
+	if (skb->len >= HCI_EVENT_HDR_SIZE + sizeof(struct hci_ev_cmd_status) &&
+	    hdr->evt == HCI_EV_CMD_STATUS) {
+		struct hci_ev_cmd_status *ev = (void *)(skb->data + HCI_EVENT_HDR_SIZE);
+
+		if (!ev->ncmd)
+			ev->ncmd = 1;
+	} else if (skb->len >= HCI_EVENT_HDR_SIZE + sizeof(*cc) + sizeof(*rp) &&
+		   hdr->evt == HCI_EV_CMD_COMPLETE) {
+		cc = (void *)(skb->data + HCI_EVENT_HDR_SIZE);
+		rp = (void *)(cc + 1);
+
+		if (cc->opcode == cpu_to_le16(HCI_OP_READ_LOCAL_FEATURES))
+			rp->features[0] &= ~LMP_RSWITCH;
+	} else if (skb->len >= HCI_EVENT_HDR_SIZE && hdr->evt == HCI_EV_CONN_REQUEST) {
+		data->csr_accepting = true;
+	} else if (skb->len >= HCI_EVENT_HDR_SIZE && hdr->evt == HCI_EV_LINK_KEY_NOTIFY &&
+		   data->csr_accepting) {
+		kfree_skb(data->csr_key_skb);
+		data->csr_key_skb = skb;
+		return 0;
+	} else if (skb->len >= HCI_EVENT_HDR_SIZE && hdr->evt == HCI_EV_CONN_COMPLETE) {
+		struct sk_buff *key = data->csr_key_skb;
+		int err;
+
+		data->csr_accepting = false;
+		data->csr_key_skb = NULL;
+		err = hci_recv_frame(hdev, skb);
+		if (key)
+			hci_recv_frame(hdev, key);
+		return err;
+	}
+
+	return hci_recv_frame(hdev, skb);
 }
 
 static void btusb_notify(struct hci_dev *hdev, unsigned int evt)
@@ -4512,6 +4619,13 @@ static int btusb_probe(struct usb_interface *intf,
 		if (le16_to_cpu(udev->descriptor.idVendor)  == 0x0a12 &&
 		    le16_to_cpu(udev->descriptor.idProduct) == 0x0001)
 			hdev->setup = btusb_setup_csr;
+
+		if (le16_to_cpu(udev->descriptor.idVendor)  == 0x0a12 &&
+		    le16_to_cpu(udev->descriptor.idProduct) == 0x0001 &&
+		    bcdDevice == 0x1915) {
+			hdev->send = btusb_send_frame_csr_1915;
+			data->recv_event = btusb_recv_event_csr_1915;
+		}
 	}
 
 	if (id->driver_info & BTUSB_SNIFFER) {
@@ -4645,6 +4759,7 @@ static void btusb_disconnect(struct usb_interface *intf)
 		usb_driver_release_interface(&btusb_driver, data->intf);
 	}
 
+	kfree_skb(data->csr_key_skb);
 	hci_free_dev(hdev);
 	kfree(data);
 }
