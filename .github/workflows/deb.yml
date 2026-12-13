@@ -1,0 +1,77 @@
+name: deb
+
+# One .deb per TV box kernel, built against the linux-headers of an image build
+# of trashelec/tvbox-wrapfirst, so the module matches that kernel exactly.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { box: rk322x, run: 47895435166, artifact: rk322x-box-edge-trixie-minimal, arch: arm, deb: armhf, cross: arm-linux-gnueabihf- }
+          - { box: s805, run: 48352711932, artifact: aml-s805-mxq-edge-trixie-minimal, arch: arm, deb: armhf, cross: arm-linux-gnueabihf- }
+          - { box: s905w, run: 47895435071, artifact: aml-s9xx-box-edge-trixie-minimal, arch: arm64, deb: arm64, cross: aarch64-linux-gnu- }
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 30
+    env:
+      KMAKE: ARCH=${{ matrix.arch }} CROSS_COMPILE=${{ matrix.cross }}
+    steps:
+      - name: Toolchain
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential gcc-arm-linux-gnueabihf gcc-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev kmod python3 pahole cpio xz-utils zstd
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          repository: trashelec/tvbox-wrapfirst
+          run-id: ${{ matrix.run }}
+          name: ${{ matrix.artifact }}
+          github-token: ${{ github.token }}
+          path: image
+      - name: Kernel headers
+        run: |
+          IMG=$(ls image/linux-image-*.deb)
+          dpkg-deb -x $(ls image/linux-headers-*.deb) hdr
+          H=$(ls -d $PWD/hdr/usr/src/linux-headers-*)
+          echo "KDIR=$H" >> $GITHUB_ENV
+          echo "KREL=$(cat $H/include/config/kernel.release)" >> $GITHUB_ENV
+          echo "IMGPKG=$(dpkg-deb -f $IMG Package)" >> $GITHUB_ENV
+          echo "IMGVER=$(dpkg-deb -f $IMG Version)" >> $GITHUB_ENV
+          cd $H
+          make $KMAKE olddefconfig
+          make $KMAKE -j$(nproc) scripts
+          make $KMAKE -j$(nproc) M=scripts/mod
+          [ ! -f include/generated/.armbian-build.tar.gz ] || tar -xzf include/generated/.armbian-build.tar.gz
+          grep CONFIG_BT_HCIBTUSB .config
+      - name: Build and package
+        run: |
+          make KDIR=$KDIR $KMAKE
+          modinfo -F vermagic btusb.ko | grep "^$KREL "
+          P=pkg
+          install -d $P/DEBIAN
+          install -D -m 0644 btusb.ko $P/lib/modules/$KREL/updates/btusb.ko
+          ${{ matrix.cross }}strip --strip-debug $P/lib/modules/$KREL/updates/btusb.ko
+          printf '#!/bin/sh\nset -e\n[ "$1" = configure ] || exit 0\ndepmod %s\necho "btusb-csr1915: reboot, or: modprobe -r btusb; modprobe btusb"\n' $KREL > $P/DEBIAN/postinst
+          printf '#!/bin/sh\nset -e\n[ "$1" = remove ] || exit 0\n[ ! -d /lib/modules/%s ] || depmod %s\n' $KREL $KREL > $P/DEBIAN/postrm
+          chmod 755 $P/DEBIAN/postinst $P/DEBIAN/postrm
+          sh -n $P/DEBIAN/postinst; sh -n $P/DEBIAN/postrm
+          printf '%s\n' "Package: btusb-csr1915-$KREL" "Version: 1" "Architecture: ${{ matrix.deb }}" \
+            "Maintainer: trashelec" "Section: kernel" "Priority: optional" "Depends: $IMGPKG (= $IMGVER)" \
+            "Homepage: https://github.com/trashelec/btusb-csr1915" \
+            "Description: btusb with a fix for the CSR clone 0a12:0001 rev 19.15 ($KREL)" \
+            " Takes the place of the kernel's own btusb; other dongles are not changed." > $P/DEBIAN/control
+          dpkg-deb --root-owner-group -b $P btusb-csr1915_1_${{ matrix.box }}_$KREL.deb
+          dpkg-deb -I *.deb; dpkg-deb -c *.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.box }}
+          path: "*.deb"
